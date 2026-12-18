@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# Test caches
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local boards (never commit personal task data)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store

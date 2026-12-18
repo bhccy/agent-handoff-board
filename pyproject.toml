@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-handoff-board"
+version = "0.1.0"
+description = "Shared task, handoff & approval board for multi-agent apps (Claude Duet, Muse, Pickle, Vooy, Bird) via MCP stdio/HTTP, REST and CLI. Zero dependencies, SQLite-backed."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "bhccy", email = "bhccy@users.noreply.github.com" }]
+keywords = [
+    "mcp",
+    "model-context-protocol",
+    "ai-agents",
+    "multi-agent",
+    "handoff",
+    "approval",
+    "task-board",
+    "sqlite",
+    "claude",
+    "pickle",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Utilities",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+agent-handoff = "agent_handoff_board.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/bhccy/agent-handoff-board"
+Repository = "https://github.com/bhccy/agent-handoff-board"
+Issues = "https://github.com/bhccy/agent-handoff-board/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+agent_handoff_board = ["py.typed"]
+
+[tool.pytest.ini_options]
+minversion = "7.0"
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"
