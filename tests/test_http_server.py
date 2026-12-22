@@ -588,3 +588,230 @@ def test_options_request_allowed(http):
     status, _body, headers, _raw = http.request("OPTIONS", "/mcp")
     assert status == 204
     assert "POST" in headers["allow"]
+
+
+# ---------------------------------------------------------------------------
+# v0.2.0: update / cancel / reopen via REST, search, recent_limit, HTTP fixes
+# ---------------------------------------------------------------------------
+
+
+def test_rest_update_cancel_reopen_flow(http):
+    status, body, _h, _r = http.post(
+        "/api/handoffs", {"title": "Old title", "from_agent": "muse", "priority": "low"}
+    )
+    assert status == 201
+    hid = body["handoff"]["id"]
+
+    status, body, _h, _r = http.post(
+        f"/api/handoffs/{hid}/update",
+        {"agent": "muse", "title": "New title", "priority": "high", "payload": {"n": 1}},
+    )
+    assert status == 200
+    assert body["handoff"]["title"] == "New title"
+    assert body["handoff"]["priority"] == "high"
+    assert body["handoff"]["payload"] == {"n": 1}
+
+    status, body, _h, _r = http.post(
+        f"/api/handoffs/{hid}/claim", {"agent": "pickle"}
+    )
+    assert status == 200
+    status, body, _h, _r = http.post(
+        f"/api/handoffs/{hid}/update", {"agent": "muse", "summary": "nope"}
+    )
+    assert status == 403
+    assert body["error"]["code"] == "forbidden"
+    status, body, _h, _r = http.post(
+        f"/api/handoffs/{hid}/update", {"agent": "pickle", "summary": "working"}
+    )
+    assert status == 200 and body["handoff"]["summary"] == "working"
+
+    status, body, _h, _r = http.post(f"/api/handoffs/{hid}/cancel", {"agent": "muse"})
+    assert status == 403
+    status, body, _h, _r = http.post(
+        f"/api/handoffs/{hid}/cancel", {"agent": "pickle", "note": "dropped"}
+    )
+    assert status == 200
+    assert body["handoff"]["status"] == "canceled"
+    assert body["handoff"]["cancel_reason"] == "dropped"
+
+    status, body, _h, _r = http.post(f"/api/handoffs/{hid}/reopen", {"agent": "owner"})
+    assert status == 200
+    assert body["handoff"]["status"] == "open"
+    assert body["handoff"]["claimed_by"] is None
+
+    status, body, _h, _r = http.get(f"/api/handoffs/{hid}/events")
+    assert [e["event"] for e in body["events"]] == [
+        "created",
+        "updated",
+        "claimed",
+        "updated",
+        "canceled",
+        "reopened",
+    ]
+
+
+def test_rest_reopen_rejected_gate_returns_needs_approval(http):
+    _, body, _, _ = http.post(
+        "/api/handoffs",
+        {"title": "Spend", "requires_approval": True, "decision_prompt": "Pay 30 USD?"},
+    )
+    hid = body["handoff"]["id"]
+    assert http.post(f"/api/handoffs/{hid}/approve", {"decision": "rejected"})[0] == 200
+    status, body, _h, _r = http.post(f"/api/handoffs/{hid}/reopen", {})
+    assert status == 200
+    assert body["handoff"]["status"] == "needs_approval"
+    assert body["handoff"]["decision_result"] is None
+    assert body["handoff"]["decision_prompt"] == "Pay 30 USD?"
+
+    blocked = http.post(f"/api/handoffs/{hid}/claim", {"agent": "pickle"})
+    assert blocked[0] == 409
+    assert blocked[1]["error"]["reason"] == "approval_required"
+
+
+def test_rest_new_action_error_statuses(http):
+    _, body, _, _ = http.post("/api/handoffs", {"title": "plain"})
+    hid = body["handoff"]["id"]
+
+    # update with no fields -> 400
+    status, body, _h, _r = http.post(f"/api/handoffs/{hid}/update", {})
+    assert status == 400
+    assert body["error"]["code"] == "validation_error"
+
+    # reopen an active handoff -> 409
+    status, body, _h, _r = http.post(f"/api/handoffs/{hid}/reopen", {})
+    assert status == 409
+    assert body["error"]["code"] == "invalid_transition"
+
+    # cancel, then edit -> 409
+    assert http.post(f"/api/handoffs/{hid}/cancel", {})[0] == 200
+    status, body, _h, _r = http.post(f"/api/handoffs/{hid}/update", {"title": "x"})
+    assert status == 409
+
+    # cancel again -> 409
+    status, body, _h, _r = http.post(f"/api/handoffs/{hid}/cancel", {})
+    assert status == 409
+
+
+
+def test_rest_search_and_brief_recent_limit(http):
+    for title in ("Release notes", "릴리스 노트", "Other"):
+        http.post("/api/handoffs", {"title": title})
+
+    status, body, _h, _r = http.get("/api/handoffs?search=release")
+    assert status == 200
+    assert [h["title"] for h in body["handoffs"]] == ["Release notes"]
+
+    status, body, _h, _r = http.get("/api/handoffs?search=%EB%A6%B4%EB%A6%AC%EC%8A%A4")
+    assert status == 200
+    assert [h["title"] for h in body["handoffs"]] == ["릴리스 노트"]
+
+    status, body, _h, _r = http.get("/api/handoffs?search=missing")
+    assert status == 200 and body["count"] == 0
+
+    status, body, _h, _r = http.get("/api/handoffs?search=" + "x" * 201)
+    assert status == 400
+
+    # complete one so the brief has a recently-completed item
+    hid = body_id = http.get("/api/handoffs?search=Other")[1]["handoffs"][0]["id"]
+    http.post(f"/api/handoffs/{hid}/claim", {"agent": "pickle"})
+    http.post(f"/api/handoffs/{hid}/complete", {"agent": "pickle", "result_summary": "ok"})
+
+    status, body, _h, _r = http.get("/api/brief?recent_limit=0")
+    assert status == 200 and body["recently_completed"] == []
+    status, body, _h, _r = http.get("/api/brief?recent_limit=1")
+    assert status == 200 and len(body["recently_completed"]) == 1
+    status, body, _h, _r = http.get("/api/brief?recent_limit=abc")
+    assert status == 400 and body["error"]["code"] == "validation_error"
+    status, body, _h, _r = http.get("/api/brief?recent_limit=-1")
+    assert status == 400
+    assert body_id == hid
+
+
+def test_head_returns_headers_without_body(http):
+    status, body, headers, raw = http.request("HEAD", "/health")
+    assert status == 200
+    assert body is None and raw == b""
+    assert headers["content-type"].startswith("application/json")
+    assert int(headers["content-length"]) > 0
+
+    http.post("/api/handoffs", {"title": "head check"})
+    status, body, headers, raw = http.request("HEAD", "/api/handoffs")
+    assert status == 200
+    assert body is None and raw == b""
+    assert int(headers["content-length"]) > 0
+
+
+def test_unsupported_methods_return_json_405(http):
+    for method in ("PUT", "PATCH", "DELETE"):
+        status, body, headers, _raw = http.request(method, "/api/handoffs", {"title": "x"})
+        assert status == 405, method
+        assert headers["allow"] == "GET, POST, OPTIONS"
+        assert headers["content-type"].startswith("application/json")
+        assert body["error"]["code"] == "method_not_allowed"
+        assert method in body["error"]["message"]
+
+
+def test_cors_headers_for_allowed_origin(http_server_factory):
+    http, _server = http_server_factory(allowed_origins=["https://app.example"])
+
+    status, _body, headers, _raw = http.request(
+        "OPTIONS", "/mcp", headers={"Origin": "https://app.example"}
+    )
+    assert status == 204
+    assert headers["access-control-allow-origin"] == "https://app.example"
+    assert "authorization" in headers["access-control-allow-headers"].lower()
+    assert headers["vary"] == "Origin"
+
+    status, _body, headers, _raw = http.get("/api/handoffs", headers={"Origin": "https://app.example"})
+    assert status == 200
+    assert headers["access-control-allow-origin"] == "https://app.example"
+
+    # foreign origins are still rejected and get no CORS grant
+    status, body, headers, _raw = http.request(
+        "OPTIONS", "/mcp", headers={"Origin": "https://evil.example"}
+    )
+    assert status == 204
+    assert "access-control-allow-origin" not in headers
+    status, body, headers, _raw = http.get("/api/handoffs", headers={"Origin": "https://evil.example"})
+    assert status == 403
+    assert "access-control-allow-origin" not in headers
+
+    http_wild, _server2 = http_server_factory(allowed_origins=["*"])
+    _s, _b, headers, _raw = http_wild.get("/api/handoffs", headers={"Origin": "https://anything.example"})
+    assert headers["access-control-allow-origin"] == "*"
+
+
+def test_index_lists_v020_endpoints(http):
+    status, body, _h, _r = http.get("/")
+    assert status == 200
+    for key in ("update", "cancel", "reopen"):
+        assert key in body["endpoints"]
+    assert "recent_limit" in body["endpoints"]["brief"]
+
+
+def test_mcp_v020_tools_over_http(http):
+    status, body, _h, _r = http.rpc(rpc("tools/list", req_id=1))
+    assert status == 200
+    names = [t["name"] for t in body["result"]["tools"]]
+    for name in ("update_handoff", "cancel_handoff", "reopen_handoff"):
+        assert name in names
+
+    _, body, _, _ = http.rpc(
+        rpc("tools/call", {"name": "post_handoff", "arguments": {"title": "http edit"}})
+    )
+    hid = body["result"]["structuredContent"]["handoff"]["id"]
+    _, body, _, _ = http.rpc(
+        rpc(
+            "tools/call",
+            {"name": "update_handoff", "arguments": {"handoff_id": hid, "title": "http edited"}},
+        )
+    )
+    assert body["result"]["structuredContent"]["handoff"]["title"] == "http edited"
+    _, body, _, _ = http.rpc(
+        rpc("tools/call", {"name": "cancel_handoff", "arguments": {"handoff_id": hid}})
+    )
+    assert body["result"]["structuredContent"]["handoff"]["status"] == "canceled"
+    _, body, _, _ = http.rpc(
+        rpc("tools/call", {"name": "reopen_handoff", "arguments": {"handoff_id": hid}})
+    )
+    assert body["result"]["structuredContent"]["handoff"]["status"] == "open"

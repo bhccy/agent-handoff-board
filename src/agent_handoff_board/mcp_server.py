@@ -77,7 +77,9 @@ INSTRUCTIONS = (
     "claimed work); call complete_handoff with a result_summary when done. "
     "Items in 'needs_approval' are gated on a human: do not start them - the human approves or rejects them "
     "with approve_handoff. If work needs a human decision, post it with requires_approval=true and a clear "
-    "decision_prompt, or call request_approval on a handoff you already claimed."
+    "decision_prompt, or call request_approval on a handoff you already claimed. "
+    "There is no delete: use cancel_handoff to drop a handoff (with a reason), update_handoff to fix its "
+    "fields while it is still active, and reopen_handoff to put a done or canceled handoff back to work."
 )
 
 # ---------------------------------------------------------------------------
@@ -136,6 +138,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "agent": {"type": "string", "description": "Only handoffs where this agent is the sender, the addressee or the claimer."},
                 "priority": {"type": "string", "enum": list(PRIORITIES)},
+                "search": {"type": "string", "description": "Case-insensitive text match on title and summary."},
                 "limit": {"type": "integer", "default": 50, "minimum": 1, "maximum": 500},
             },
         },
@@ -217,7 +220,71 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "board_id": {"type": "string", "default": DEFAULT_BOARD, "description": "Board id (default 'default')."},
+                "recent_limit": {
+                    "type": "integer",
+                    "default": 5,
+                    "minimum": 0,
+                    "maximum": 100,
+                    "description": "How many recently completed handoffs to include (0-100, default 5).",
+                },
             },
+        },
+    },
+    {
+        "name": "update_handoff",
+        "description": (
+            "Edit the fields of an open, in_progress or needs_approval handoff (title, summary, priority, "
+            "to_agent, payload, decision_prompt). At least one field is required. A claimed handoff can only "
+            "be edited by its claiming agent (pass agent). Closed (done/canceled) handoffs cannot be edited; "
+            "reopen them first."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "handoff_id": {"type": "string", "description": "Handoff id (or unambiguous id prefix)."},
+                "agent": {"type": "string", "description": "Agent making the edit (required for in_progress handoffs; must be the claimer)."},
+                "title": {"type": "string", "description": "New title (max 200 characters)."},
+                "summary": {"type": "string", "description": "New context text (empty string clears it)."},
+                "priority": {"type": "string", "enum": list(PRIORITIES), "description": "New priority."},
+                "to_agent": {"type": "string", "description": "New addressee (empty or '*' means anyone)."},
+                "payload": {"type": "object", "description": "Replacement JSON object payload ({ } clears it)."},
+                "decision_prompt": {"type": "string", "description": "New question for the human (required when the handoff needs approval)."},
+            },
+            "required": ["handoff_id"],
+        },
+    },
+    {
+        "name": "cancel_handoff",
+        "description": (
+            "Cancel an open, in_progress or needs_approval handoff -> 'canceled'. Use this instead of deleting "
+            "work that is no longer needed; the optional note is kept as the cancel reason. A claimed handoff "
+            "can only be canceled by its claiming agent."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "handoff_id": {"type": "string", "description": "Handoff id (or unambiguous id prefix)."},
+                "agent": {"type": "string", "description": "Agent canceling (must be the claimer if in_progress)."},
+                "note": {"type": "string", "description": "Why it was canceled (stored as cancel_reason)."},
+            },
+            "required": ["handoff_id"],
+        },
+    },
+    {
+        "name": "reopen_handoff",
+        "description": (
+            "Reopen a done or canceled handoff. The claim and result summary are cleared. If the handoff "
+            "requires approval and was never approved, it returns to 'needs_approval' so a human decides "
+            "again; otherwise it returns to 'open' and is ready to claim."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "handoff_id": {"type": "string", "description": "Handoff id (or unambiguous id prefix)."},
+                "agent": {"type": "string", "description": "Agent or person reopening it."},
+                "note": {"type": "string", "description": "Optional note explaining why it was reopened."},
+            },
+            "required": ["handoff_id"],
         },
     },
 ]
@@ -306,7 +373,10 @@ _POST_FIELDS = {
     "requires_approval",
     "decision_prompt",
 }
-_LIST_FIELDS = {"board_id", "status", "agent", "priority", "limit"}
+_LIST_FIELDS = {"board_id", "status", "agent", "priority", "search", "limit"}
+_UPDATE_FIELDS = {"handoff_id", "agent", "title", "summary", "priority", "to_agent", "payload", "decision_prompt"}
+_CANCEL_FIELDS = {"handoff_id", "agent", "note"}
+_REOPEN_FIELDS = {"handoff_id", "agent", "note"}
 
 
 def _dispatch_tool(store: HandoffStore, name: str, args: Mapping[str, Any]) -> dict[str, Any]:
@@ -338,6 +408,7 @@ def _dispatch_tool(store: HandoffStore, name: str, args: Mapping[str, Any]) -> d
             status=_get_status(args),
             agent=agent or None,
             priority=priority or None,
+            search=_get_str(args, "search"),
             limit=limit,
         )
         return {"board_id": board_id, "count": len(handoffs), "handoffs": handoffs}
@@ -379,9 +450,42 @@ def _dispatch_tool(store: HandoffStore, name: str, args: Mapping[str, Any]) -> d
         return {"handoff": handoff}
 
     if name == "board_brief":
-        _reject_unknown(args, {"board_id"})
+        _reject_unknown(args, {"board_id", "recent_limit"})
         board_id = _get_str(args, "board_id", default=DEFAULT_BOARD) or DEFAULT_BOARD
-        return store.board_brief(board_id)
+        recent_limit = _get_int(args, "recent_limit", 5)
+        return store.board_brief(board_id, recent_limit=recent_limit)
+
+    if name == "update_handoff":
+        _reject_unknown(args, _UPDATE_FIELDS)
+        handoff = store.update_handoff(
+            _get_str(args, "handoff_id", required=True) or "",
+            agent=_get_str(args, "agent"),
+            title=_get_str(args, "title"),
+            summary=_get_str(args, "summary"),
+            priority=_get_str(args, "priority"),
+            to_agent=_get_str(args, "to_agent"),
+            payload=_get_mapping(args, "payload"),
+            decision_prompt=_get_str(args, "decision_prompt"),
+        )
+        return {"handoff": handoff}
+
+    if name == "cancel_handoff":
+        _reject_unknown(args, _CANCEL_FIELDS)
+        handoff = store.cancel_handoff(
+            _get_str(args, "handoff_id", required=True) or "",
+            _get_str(args, "agent", default="") or "",
+            note=_get_str(args, "note"),
+        )
+        return {"handoff": handoff}
+
+    if name == "reopen_handoff":
+        _reject_unknown(args, _REOPEN_FIELDS)
+        handoff = store.reopen_handoff(
+            _get_str(args, "handoff_id", required=True) or "",
+            _get_str(args, "agent", default="") or "",
+            note=_get_str(args, "note"),
+        )
+        return {"handoff": handoff}
 
     raise ValidationError(f"unknown tool: {name}")  # pragma: no cover - guarded by caller
 
@@ -670,7 +774,12 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
         if content_type:
             self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        for key, value in (extra_headers or {}).items():
+        extra = dict(extra_headers or {})
+        cors = self._cors_origin()
+        if cors is not None and "Access-Control-Allow-Origin" not in extra:
+            extra["Access-Control-Allow-Origin"] = cors
+            extra["Vary"] = "Origin"
+        for key, value in extra.items():
             self.send_header(key, value)
         self.end_headers()
         if self.command != "HEAD" and body:
@@ -678,6 +787,23 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError):  # pragma: no cover
                 pass
+
+    def _cors_origin(self) -> str | None:
+        """Return the Access-Control-Allow-Origin value for this request, or None."""
+
+        headers = getattr(self, "headers", None)
+        origin = headers.get("Origin") if headers is not None else None
+        if not origin:
+            return None
+        allowed = self.srv.allowed_origins
+        if "*" in allowed:
+            return "*"
+        if origin in allowed:
+            return origin
+        host = (urlparse(origin).hostname or "").lower()
+        if host in ("localhost", "127.0.0.1", "::1"):
+            return origin
+        return None
 
     def _send_json(
         self, status: int, payload: Any, extra_headers: Mapping[str, str] | None = None
@@ -786,7 +912,10 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
                             "request-approval": "POST /api/handoffs/{id}/request-approval",
                             "approve": "POST /api/handoffs/{id}/approve",
                             "complete": "POST /api/handoffs/{id}/complete",
-                            "brief": "GET /api/brief?board_id=default",
+                            "update": "POST /api/handoffs/{id}/update",
+                            "cancel": "POST /api/handoffs/{id}/cancel",
+                            "reopen": "POST /api/handoffs/{id}/reopen",
+                            "brief": "GET /api/brief?board_id=default&recent_limit=5",
                             "boards": "GET /api/boards",
                         },
                     },
@@ -834,26 +963,21 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
             status_arg: Any = None
             if status_values:
                 status_arg = status_values if len(status_values) > 1 else status_values[0]
-            limit_raw = q("limit")
-            limit = 50
-            if limit_raw not in (None, ""):
-                try:
-                    limit = int(limit_raw)  # type: ignore[arg-type]
-                except ValueError as exc:
-                    raise ValidationError("query parameter 'limit' must be an integer") from exc
             handoffs = store.list_handoffs(
                 board_id,
                 status=status_arg,
                 agent=q("agent"),
                 priority=q("priority"),
-                limit=limit,
+                search=q("search"),
+                limit=self._query_int(q, "limit", 50),
             )
             self._send_json(200, {"board_id": board_id, "count": len(handoffs), "handoffs": handoffs})
             return
 
         if path == "/api/brief":
             board_id = q("board_id", q("board", DEFAULT_BOARD)) or DEFAULT_BOARD
-            self._send_json(200, store.board_brief(board_id))
+            recent_limit = self._query_int(q, "recent_limit", 5)
+            self._send_json(200, store.board_brief(board_id, recent_limit=recent_limit))
             return
 
         if path == "/api/boards":
@@ -876,6 +1000,16 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
                 return
 
         self._send_simple_error(404, "not_found", f"no route for GET {path}")
+
+    @staticmethod
+    def _query_int(q: Any, key: str, default: int) -> int:
+        raw = q(key)
+        if raw in (None, ""):
+            return default
+        try:
+            return int(raw)
+        except ValueError as exc:
+            raise ValidationError(f"query parameter '{key}' must be an integer") from exc
 
     # -- POST -----------------------------------------------------------------
 
@@ -974,6 +1108,9 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
                 "request-approval": "request_approval",
                 "approve": "approve_handoff",
                 "complete": "complete_handoff",
+                "update": "update_handoff",
+                "cancel": "cancel_handoff",
+                "reopen": "reopen_handoff",
             }.get(action)
             if tool is not None:
                 args = dict(data)
@@ -986,12 +1123,47 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
 
         self._send_simple_error(404, "not_found", f"no route for POST {path}")
 
-    # -- OPTIONS --------------------------------------------------------------
+    # -- OPTIONS / HEAD / other methods ---------------------------------------
 
     def do_OPTIONS(self) -> None:  # noqa: N802 - stdlib naming
-        self._send_empty(
-            204, {"Allow": "GET, POST, OPTIONS", "Access-Control-Allow-Methods": "GET, POST, OPTIONS"}
+        headers = {
+            "Allow": "GET, POST, OPTIONS",
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        }
+        cors = self._cors_origin()
+        if cors is not None:
+            headers["Access-Control-Allow-Origin"] = cors
+            headers["Vary"] = "Origin"
+            headers["Access-Control-Allow-Headers"] = (
+                "Authorization, Content-Type, X-API-Key, MCP-Protocol-Version, Accept"
+            )
+            headers["Access-Control-Max-Age"] = "600"
+        self._send_empty(204, headers)
+
+    def do_HEAD(self) -> None:  # noqa: N802 - stdlib naming
+        # Same headers as GET; _send_bytes skips the body for HEAD.
+        self.do_GET()
+
+    def _method_not_allowed(self) -> None:
+        self._send_json(
+            405,
+            {
+                "error": {
+                    "code": "method_not_allowed",
+                    "message": f"{self.command} is not supported; use GET, POST or OPTIONS",
+                }
+            },
+            {"Allow": "GET, POST, OPTIONS"},
         )
+
+    def do_PUT(self) -> None:  # noqa: N802 - stdlib naming
+        self._method_not_allowed()
+
+    def do_PATCH(self) -> None:  # noqa: N802 - stdlib naming
+        self._method_not_allowed()
+
+    def do_DELETE(self) -> None:  # noqa: N802 - stdlib naming
+        self._method_not_allowed()
 
 
 # ---------------------------------------------------------------------------

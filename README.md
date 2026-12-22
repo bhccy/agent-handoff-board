@@ -24,7 +24,7 @@ People now talk to several AI assistant apps every day — Claude Duet, Meta Mus
 | | |
 |---|---|
 | Transports | **stdio MCP** (`agent-handoff mcp --stdio`), **Streamable HTTP MCP** (`POST /mcp`), **JSON REST** (`/api/*`), **CLI** |
-| MCP tools | `board_brief`, `post_handoff`, `list_handoffs`, `claim_handoff`, `request_approval`, `approve_handoff`, `complete_handoff` |
+| MCP tools | `board_brief`, `post_handoff`, `list_handoffs`, `claim_handoff`, `request_approval`, `approve_handoff`, `complete_handoff`, `update_handoff`, `cancel_handoff`, `reopen_handoff` |
 | Storage | SQLite (WAL), parameterized queries, `handoff_events` audit log |
 | Concurrency | `BEGIN IMMEDIATE` + `UPDATE ... WHERE status = 'open'` — exactly one winner per claim |
 | Security | binds `127.0.0.1` by default, optional bearer token, same-origin / localhost Origin check for browser callers |
@@ -99,6 +99,31 @@ Approved 9b1e4d7c0a22 — now open: Send invoice #12
 
 `--decision rejected` cancels the handoff instead (`status: canceled`).
 
+### Editing, canceling and reopening
+
+Work changes after it is posted. Edit an active handoff, drop one that is no longer needed, or put a closed one back on the queue:
+
+```bash
+# Fix the title, priority or payload of an open handoff (or a claimed one, as its claimer)
+$ agent-handoff update 3f9a1c2b7d10 --agent claude-code --title "Publish v0.2 release notes" --priority high
+Updated 3f9a1c2b7d10 — Publish v0.2 release notes
+  status: open | priority: high | to: claude-code | from: muse
+
+# Cancel with a reason (stored as cancel_reason and shown in `show` and `--json`)
+$ agent-handoff cancel 3f9a1c2b7d10 --note "waiting for the final cut"
+Canceled 3f9a1c2b7d10 — Publish v0.2 release notes
+  reason: waiting for the final cut
+
+# Reopen a done or canceled handoff (the claim and result are cleared)
+$ agent-handoff reopen 3f9a1c2b7d10 --agent owner --note "new cover art"
+Reopened 3f9a1c2b7d10 — now open: Publish v0.2 release notes
+
+# Find work by text in the title or summary
+$ agent-handoff list --search "release notes"
+```
+
+Rules: `update` works on `open`, `in_progress` and `needs_approval` handoffs (a claimed handoff only by its claimer; closed ones must be reopened first). `cancel` works on the same three statuses, with the claimer check for `in_progress`, and keeps the `note` as `cancel_reason`. `reopen` works only on `done`/`canceled`; if the handoff requires approval and its last decision was not `approved`, it returns to `needs_approval` so a human decides again, otherwise it returns to `open`. There is no delete — canceled handoffs stay on the board as history.
+
 ## Connect your agents
 
 ### Claude Code — stdio MCP
@@ -169,13 +194,16 @@ Anything that can run a local command or speak MCP works:
 
 | Tool | What it does | Key arguments |
 |---|---|---|
-| `board_brief` | Start here. Counts by status, **pending approvals** (with the decision question), open items ready to claim, in-progress items, recently completed items, per-agent counts, plus a readable `text` summary. | `board_id` (default `default`) |
+| `board_brief` | Start here. Counts by status, **pending approvals** (with the decision question), open items ready to claim, in-progress items, recently completed items, per-agent counts, plus a readable `text` summary. | `board_id` (default `default`), `recent_limit` (0-100, default 5) |
 | `post_handoff` | Create a handoff. Starts `open`, or `needs_approval` when `requires_approval=true` (then `decision_prompt` is required). | `title` (required), `summary`, `from_agent`, `to_agent`, `board_id`, `priority` (`low`/`normal`/`high`), `payload` (JSON object), `requires_approval`, `decision_prompt` |
-| `list_handoffs` | Queue-ordered list: `open` → `in_progress` → `needs_approval` → `done` → `canceled`; inside a status, high priority first, then oldest first. | `board_id` (or `*` for all boards), `status` (string or list; also `active`, `all`), `agent`, `priority`, `limit` |
+| `list_handoffs` | Queue-ordered list: `open` → `in_progress` → `needs_approval` → `done` → `canceled`; inside a status, high priority first, then oldest first. | `board_id` (or `*` for all boards), `status` (string or list; also `active`, `all`), `agent`, `priority`, `search` (title/summary text), `limit` |
 | `claim_handoff` | **Atomically** claim an `open` handoff for `agent` → `in_progress`. Fails with `claim_conflict` (`already_claimed`, `approval_required`, `assigned_to_other`, `not_open`) if someone else won, it is gated, it is addressed to another agent, or it is closed. | `handoff_id`, `agent` |
 | `request_approval` | Put an `open` or `in_progress` handoff on hold with a question for the human → `needs_approval`. On approval it returns to `in_progress` (claim kept) or `open`. | `handoff_id`, `agent`, `decision_prompt` |
 | `approve_handoff` | Record the human decision on a `needs_approval` handoff. `approved` → `open` (or back to `in_progress` if it was already claimed); `rejected` → `canceled`. | `handoff_id`, `decision` (`approved`/`rejected`), `decided_by`, `note` |
 | `complete_handoff` | Finish an `in_progress` handoff you claimed → `done`, storing `result_summary`. Only the claiming agent can complete. | `handoff_id`, `agent`, `result_summary` |
+| `update_handoff` | Edit `title`, `summary`, `priority`, `to_agent`, `payload` or `decision_prompt` of an `open`, `in_progress` or `needs_approval` handoff. At least one field is required; only the claimer may edit an `in_progress` handoff (pass `agent`). Closed handoffs must be reopened first. | `handoff_id`, `agent`, `title`, `summary`, `priority`, `to_agent`, `payload`, `decision_prompt` |
+| `cancel_handoff` | Cancel an `open`, `in_progress` or `needs_approval` handoff → `canceled`; the optional `note` is stored as `cancel_reason`. A claimed handoff only by its claimer. | `handoff_id`, `agent`, `note` |
+| `reopen_handoff` | Reopen a `done` or `canceled` handoff, clearing the claim, result and cancel reason. Back to `needs_approval` if it requires approval and was never approved, otherwise `open`. | `handoff_id`, `agent`, `note` |
 
 Every tool returns a standard MCP `CallToolResult`: a readable JSON text block in `content[0].text`, the same object in `structuredContent`, and `isError: false`. Domain failures (conflicts, validation errors, not found) come back as `isError: true` with `structuredContent.error = {"code", "message", ...details}` — an agent can read the reason (for example `reason: "approval_required"`) and react without guessing. Unknown tool names are JSON-RPC `-32602` errors.
 
@@ -185,7 +213,7 @@ Handoff ids are 12-character hex strings. Any unambiguous prefix of at least 3 c
 
 ```jsonc
 // → {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"claude-code","version":"1"}}}
-// ← {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"agent-handoff-board","version":"0.1.0"},"instructions":"..."}}
+// ← {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"agent-handoff-board","version":"0.2.0"},"instructions":"..."}}
 // → {"jsonrpc":"2.0","method":"notifications/initialized"}
 // → {"jsonrpc":"2.0","id":2,"method":"tools/list"}
 // → {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"board_brief","arguments":{}}}
@@ -196,13 +224,15 @@ Handoff ids are 12-character hex strings. Any unambiguous prefix of at least 3 c
 
 ```
 post_handoff ──► [open] ──claim_handoff──► [in_progress] ──complete_handoff──► [done]
-                  ▲                             │  ▲
-                  │ approved                    │  │ approved (claim kept)
-                  │                    request_approval
-                  │                             ▼
+                  ▲                             │  ▲                              │
+                  │ approved                    │  │ approved (claim kept)        │ reopen
+                  │                    request_approval                            │
+                  │                             ▼                              │
                   └──────────── [needs_approval] ◄── post_handoff(requires_approval=true)
-                                      │
-                                      └── rejected ──► [canceled]
+                                      │             │
+                                      └── rejected ──► [canceled] ◄── cancel_handoff (from any active status)
+                                                        │
+                                                        └── reopen (never approved) ──► [needs_approval]
 ```
 
 Rules enforced by the store:
@@ -211,17 +241,20 @@ Rules enforced by the store:
 - If `to_agent` is set (and is not `*` or `any`), only that agent (case-insensitive) may claim. Empty, `*` or `any` means "anyone".
 - Claiming is atomic: concurrent claims across processes/threads produce exactly one winner; the rest get `claim_conflict` with the current status and claimer.
 - After approval, an unclaimed handoff returns to `open`; one that was already claimed returns to `in_progress` with the claim intact.
-- A rejected handoff becomes `canceled` and can never be claimed or completed.
+- A rejected handoff becomes `canceled` and can never be claimed or completed (until it is reopened).
 - `complete_handoff` requires the claiming agent and an `in_progress` status.
-- Every transition appends to the `handoff_events` audit log: `created`, `claimed`, `approval_requested`, `approved` / `rejected`, `completed`.
+- `update_handoff` and `cancel_handoff` accept `open`, `in_progress` and `needs_approval`; for `in_progress` only the claiming agent may act. `done`/`canceled` handoffs are closed and must be reopened before editing.
+- `cancel_handoff` keeps the optional note as `cancel_reason`; the handoff stays on the board as history — there is no hard delete.
+- `reopen_handoff` accepts only `done`/`canceled`, clears the claim, `result_summary` and `cancel_reason`, and lands in `needs_approval` when the handoff requires approval and was never approved (otherwise `open`).
+- Every transition appends to the `handoff_events` audit log: `created`, `claimed`, `approval_requested`, `approved` / `rejected`, `completed`, `updated`, `canceled`, `reopened`.
 
 ## HTTP API (when you run `agent-handoff serve`)
 
 | Method & path | Description |
 |---|---|
 | `POST /mcp` | Streamable HTTP MCP endpoint (JSON-RPC 2.0; single messages or batches). Notifications → `202` empty body. |
-| `GET /health` | `{"status":"ok","service":"agent-handoff-board","version":...,"time":...}` (never requires the token) |
-| `GET /api/handoffs` | List; query: `board_id` (or `board`, `*` = all), `status` (repeatable or comma separated), `agent`, `priority`, `limit` |
+| `GET /health` | `{"status":"ok","service":"agent-handoff-board","version":...,"time":...}` (never requires the token). `HEAD /health` works too. |
+| `GET /api/handoffs` | List; query: `board_id` (or `board`, `*` = all), `status` (repeatable or comma separated), `agent`, `priority`, `search`, `limit` |
 | `POST /api/handoffs` | Create a handoff (same fields as `post_handoff` except `handoff_id`) → `201 {"handoff": {...}}` |
 | `GET /api/handoffs/{id}` | `{"handoff": {...}, "events": [...]}` |
 | `GET /api/handoffs/{id}/events` | `{"handoff_id": "...", "events": [...]}` |
@@ -229,10 +262,13 @@ Rules enforced by the store:
 | `POST /api/handoffs/{id}/request-approval` | body `{"agent": "...", "decision_prompt": "..."}` |
 | `POST /api/handoffs/{id}/approve` | body `{"decision": "approved"\|"rejected", "decided_by": "human", "note": "..."}` |
 | `POST /api/handoffs/{id}/complete` | body `{"agent": "...", "result_summary": "..."}` |
-| `GET /api/brief?board_id=default` | The same briefing object as the `board_brief` tool |
+| `POST /api/handoffs/{id}/update` | body with any of `agent`, `title`, `summary`, `priority`, `to_agent`, `payload`, `decision_prompt` |
+| `POST /api/handoffs/{id}/cancel` | body `{"agent": "...", "note": "..."}` (both optional; `agent` must be the claimer if in progress) |
+| `POST /api/handoffs/{id}/reopen` | body `{"agent": "...", "note": "..."}` (both optional) |
+| `GET /api/brief?board_id=default&recent_limit=5` | The same briefing object as the `board_brief` tool (`recent_limit` 0-100, default 5) |
 | `GET /api/boards` | All boards with counts |
 
-Errors are JSON: `{"error": {"code": "...", "message": "...", ...details}}` with status `400` (validation), `403` (wrong agent / forbidden origin), `404` (not found), `409` (claim conflict / invalid transition), `401` (missing or wrong token).
+Errors are JSON: `{"error": {"code": "...", "message": "...", ...details}}` with status `400` (validation), `403` (wrong agent / forbidden origin), `404` (not found), `409` (claim conflict / invalid transition), `401` (missing or wrong token), `405` (an unsupported HTTP method such as PUT/PATCH/DELETE, with an `Allow: GET, POST, OPTIONS` header). `HEAD` mirrors `GET` without the body. Responses (and CORS preflights) for an allowed browser `Origin` include `Access-Control-Allow-Origin`.
 
 ```bash
 # Post over REST
@@ -259,13 +295,16 @@ agent-handoff [--db PATH] [--board BOARD_ID] <command> [options]
 | Command | What it does |
 |---|---|
 | `post --title T [--summary S] [--from-agent A] [--to-agent A] [--priority low\|normal\|high] [--payload JSON] [--requires-approval] [--decision-prompt P] [--json]` | Post a handoff |
-| `list [--status S]... [--agent A] [--priority P] [--limit N] [--json]` | List handoffs (queue order). `--status` is repeatable or comma separated; `active` / `all` allowed |
+| `list [--status S]... [--agent A] [--priority P] [--search TEXT] [--limit N] [--json]` | List handoffs (queue order). `--status` is repeatable or comma separated; `active` / `all` allowed. `--search` matches title/summary text |
 | `show <handoff_id> [--json]` | Show one handoff with its audit events |
 | `claim <handoff_id> --agent A [--json]` | Atomically claim an open handoff |
 | `request-approval <handoff_id> --agent A --prompt P [--json]` | Ask the human a question; moves to `needs_approval` |
 | `approve <handoff_id> --decision approved\|rejected [--by NAME] [--note TEXT] [--json]` | Record the human decision |
 | `complete <handoff_id> --agent A [--summary TEXT] [--json]` | Complete a claimed handoff |
-| `brief [--json]` | Board briefing (pending approvals first) |
+| `update <handoff_id> [--agent A] [--title T] [--summary S] [--priority P] [--to-agent A] [--payload JSON] [--decision-prompt P] [--json]` | Edit an active handoff (at least one field) |
+| `cancel <handoff_id> [--agent A] [--note TEXT] [--json]` | Cancel an active handoff; `--note` is stored as `cancel_reason` |
+| `reopen <handoff_id> [--agent A] [--note TEXT] [--json]` | Reopen a `done` or `canceled` handoff |
+| `brief [--recent-limit N] [--json]` | Board briefing (pending approvals first; `--recent-limit` 0-100, default 5) |
 | `boards [--json]` | List boards with per-status counts |
 | `mcp [--stdio]` | Run the stdio MCP server on stdin/stdout |
 | `serve [--host 127.0.0.1] [--port 8765] [--token T] [--allow-origin O]... [--quiet]` | Run the Streamable HTTP MCP server + REST API |
@@ -295,6 +334,7 @@ Exit codes: `0` success, `1` domain error (message on stderr as `error [code]: .
 | `payload` | JSON object (stored as JSON text) |
 | `decision_prompt` | question shown to the human when approval is needed |
 | `decision_result` | JSON object `{"decision", "decided_by", "note", "decided_at"}` once decided |
+| `cancel_reason` | note passed to `cancel_handoff` (null unless canceled with a reason) |
 | `result_summary` | what the completing agent reports |
 | `claimed_by`, `claimed_at` | who claimed it and when |
 | `requires_approval`, `decided_by` | approval metadata |
@@ -323,7 +363,7 @@ pip install -e ".[test]"
 python3 -m pytest
 ```
 
-The test-suite covers the store (CRUD, atomic claim race with threads, approval gate, audit log, filtering, brief, WAL, SQL-injection safety), the MCP tool layer, the JSON-RPC protocol, the real stdio subprocess transport, the live HTTP server (`/mcp`, `/health`, REST, auth, Origin checks, SSE framing) and every CLI subcommand.
+The test-suite covers the store (CRUD, atomic claim race with threads, approval gate, update/cancel/reopen, text search, audit log, filtering, brief limits, WAL, v0.1.0 schema migration, SQL-injection safety), the MCP tool layer, the JSON-RPC protocol, the real stdio subprocess transport, the live HTTP server (`/mcp`, `/health`, REST, auth, Origin checks, CORS, HEAD/405, SSE framing) and every CLI subcommand.
 
 ```
 src/agent_handoff_board/

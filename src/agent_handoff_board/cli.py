@@ -3,7 +3,8 @@
 Entry point: ``agent-handoff`` (or ``python -m agent_handoff_board``).
 
 Subcommands: post, list, show, claim, request-approval, approve, complete,
-brief, boards, mcp (stdio MCP server), serve (Streamable HTTP MCP + REST).
+update, cancel, reopen, brief, boards, mcp (stdio MCP server), serve
+(Streamable HTTP MCP + REST).
 """
 
 from __future__ import annotations
@@ -74,6 +75,8 @@ def _print_handoff_summary(handoff: dict[str, Any]) -> None:
         if dr.get("note"):
             line += f" — {dr['note']}"
         print(f"  decision:  {line}")
+    if handoff.get("cancel_reason"):
+        print(f"  canceled:  {handoff['cancel_reason']}")
     if handoff.get("result_summary"):
         print(f"  result:    {handoff['result_summary']}")
     if handoff.get("payload"):
@@ -147,6 +150,7 @@ def cmd_list(args: argparse.Namespace) -> int:
         status=status_arg,
         agent=args.agent,
         priority=args.priority,
+        search=args.search,
         limit=args.limit,
     )
     if args.as_json:
@@ -222,9 +226,62 @@ def cmd_complete(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_update(args: argparse.Namespace) -> int:
+    payload = None
+    if args.payload is not None:
+        try:
+            payload = json.loads(args.payload)
+        except ValueError as exc:
+            raise ValidationError(f"--payload must be valid JSON: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ValidationError("--payload must be a JSON object")
+    store = _store(args)
+    handoff = store.update_handoff(
+        args.handoff_id,
+        agent=args.agent,
+        title=args.title,
+        summary=args.summary,
+        priority=args.priority,
+        to_agent=args.to_agent,
+        payload=payload,
+        decision_prompt=args.decision_prompt,
+    )
+    if args.as_json:
+        _print_json(handoff)
+        return 0
+    print(f"Updated {handoff['id']} — {handoff['title']}")
+    print(
+        f"  status: {handoff['status']} | priority: {handoff['priority']} | "
+        f"to: {handoff['to_agent'] or '*'} | from: {handoff['from_agent'] or '-'}"
+    )
+    return 0
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    store = _store(args)
+    handoff = store.cancel_handoff(args.handoff_id, args.agent, note=args.note)
+    if args.as_json:
+        _print_json(handoff)
+        return 0
+    print(f"Canceled {handoff['id']} — {handoff['title']}")
+    if handoff.get("cancel_reason"):
+        print(f"  reason: {handoff['cancel_reason']}")
+    return 0
+
+
+def cmd_reopen(args: argparse.Namespace) -> int:
+    store = _store(args)
+    handoff = store.reopen_handoff(args.handoff_id, args.agent, note=args.note)
+    if args.as_json:
+        _print_json(handoff)
+        return 0
+    print(f"Reopened {handoff['id']} — now {handoff['status']}: {handoff['title']}")
+    return 0
+
+
 def cmd_brief(args: argparse.Namespace) -> int:
     store = _store(args)
-    brief = store.board_brief(_resolve_board(args))
+    brief = store.board_brief(_resolve_board(args), recent_limit=args.recent_limit)
     if args.as_json:
         _print_json(brief)
         return 0
@@ -357,6 +414,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_list.add_argument("--agent", default=None, help="Only handoffs involving this agent")
     p_list.add_argument("--priority", default=None, choices=list(PRIORITIES))
+    p_list.add_argument("--search", default=None, help="Case-insensitive text match on title and summary")
     p_list.add_argument("--limit", type=int, default=50)
     p_list.add_argument("--json", action="store_true", dest="as_json", help="Print JSON")
     p_list.set_defaults(func=cmd_list)
@@ -403,8 +461,51 @@ def build_parser() -> argparse.ArgumentParser:
     p_complete.add_argument("--json", action="store_true", dest="as_json", help="Print JSON")
     p_complete.set_defaults(func=cmd_complete)
 
+    # update ----------------------------------------------------------------
+    p_update = sub.add_parser(
+        "update", parents=[common], help="Edit an active handoff (title, summary, priority, addressee, payload, question)"
+    )
+    p_update.add_argument("handoff_id")
+    p_update.add_argument("--agent", default=None, help="Agent making the edit (required for a claimed handoff)")
+    p_update.add_argument("--title", default=None, help="New title")
+    p_update.add_argument("--summary", default=None, help="New context (empty string clears it)")
+    p_update.add_argument("--priority", default=None, choices=list(PRIORITIES))
+    p_update.add_argument("--to-agent", dest="to_agent", default=None, help="New addressee (empty or '*' = anyone)")
+    p_update.add_argument("--payload", default=None, metavar="JSON", help="Replacement JSON object payload")
+    p_update.add_argument("--decision-prompt", dest="decision_prompt", default=None, help="New question for the human")
+    p_update.add_argument("--json", action="store_true", dest="as_json", help="Print JSON")
+    p_update.set_defaults(func=cmd_update)
+
+    # cancel ----------------------------------------------------------------
+    p_cancel = sub.add_parser(
+        "cancel", parents=[common], help="Cancel an open, in-progress or needs_approval handoff"
+    )
+    p_cancel.add_argument("handoff_id")
+    p_cancel.add_argument("--agent", default="", help="Agent canceling (must be the claimer if in_progress)")
+    p_cancel.add_argument("--note", default=None, help="Why it was canceled (stored as cancel_reason)")
+    p_cancel.add_argument("--json", action="store_true", dest="as_json", help="Print JSON")
+    p_cancel.set_defaults(func=cmd_cancel)
+
+    # reopen ----------------------------------------------------------------
+    p_reopen = sub.add_parser(
+        "reopen", parents=[common], help="Reopen a done or canceled handoff"
+    )
+    p_reopen.add_argument("handoff_id")
+    p_reopen.add_argument("--agent", default="", help="Agent or person reopening it")
+    p_reopen.add_argument("--note", default=None, help="Why it was reopened")
+    p_reopen.add_argument("--json", action="store_true", dest="as_json", help="Print JSON")
+    p_reopen.set_defaults(func=cmd_reopen)
+
     # brief -----------------------------------------------------------------
     p_brief = sub.add_parser("brief", parents=[common], help="Board briefing: approvals, open work, progress")
+    p_brief.add_argument(
+        "--recent-limit",
+        dest="recent_limit",
+        type=int,
+        default=5,
+        metavar="N",
+        help="How many recently completed handoffs to include (0-100, default 5)",
+    )
     p_brief.add_argument("--json", action="store_true", dest="as_json", help="Print JSON")
     p_brief.set_defaults(func=cmd_brief)
 

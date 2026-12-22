@@ -437,12 +437,151 @@ def test_parser_exposes_all_subcommands():
         "request-approval",
         "approve",
         "complete",
+        "update",
+        "cancel",
+        "reopen",
         "brief",
         "boards",
         "mcp",
         "serve",
     ):
         assert command in help_text
+
+
+# ---------------------------------------------------------------------------
+# v0.2.0: update / cancel / reopen / search / recent-limit
+# ---------------------------------------------------------------------------
+
+
+def test_cli_update_cancel_reopen_flow(tmp_path, capsys):
+    db = tmp_path / "board.db"
+    hid = post_and_get_id(capsys, db, "--from-agent", "muse", "--title", "Old title")
+
+    code, out, err = run(
+        capsys,
+        "--db",
+        str(db),
+        "update",
+        hid,
+        "--agent",
+        "muse",
+        "--title",
+        "New title",
+        "--priority",
+        "high",
+        "--payload",
+        '{"k": 1}',
+    )
+    assert code == 0, err
+    assert f"Updated {hid}" in out and "New title" in out and "priority: high" in out
+
+    code, out, err = run(capsys, "--db", str(db), "show", hid, "--json")
+    detail = json.loads(out)
+    assert detail["title"] == "New title"
+    assert detail["priority"] == "high"
+    assert detail["payload"] == {"k": 1}
+    assert [e["event"] for e in detail["events"]] == ["created", "updated"]
+
+    code, out, err = run(capsys, "--db", str(db), "cancel", hid, "--agent", "muse", "--note", "dup")
+    assert code == 0, err
+    assert f"Canceled {hid}" in out and "dup" in out
+
+    code, out, err = run(capsys, "--db", str(db), "show", hid)
+    assert "status:    canceled" in out
+    assert "canceled:  dup" in out
+
+    code, out, err = run(capsys, "--db", str(db), "reopen", hid, "--agent", "owner", "--note", "again")
+    assert code == 0, err
+    assert f"Reopened {hid}" in out and "now open" in out
+
+    code, out, err = run(capsys, "--db", str(db), "show", hid, "--json")
+    detail = json.loads(out)
+    assert detail["status"] == "open"
+    assert detail["cancel_reason"] is None
+    assert [e["event"] for e in detail["events"]] == ["created", "updated", "canceled", "reopened"]
+
+    # --json outputs on the new subcommands
+    code, out, err = run(capsys, "--db", str(db), "update", hid, "--summary", "ctx", "--json")
+    assert code == 0 and json.loads(out)["summary"] == "ctx"
+    code, out, err = run(capsys, "--db", str(db), "cancel", hid, "--json")
+    assert code == 0 and json.loads(out)["status"] == "canceled"
+    code, out, err = run(capsys, "--db", str(db), "reopen", hid, "--json")
+    assert code == 0 and json.loads(out)["status"] == "open"
+
+
+def test_cli_claim_update_cancel_authorization(tmp_path, capsys):
+    db = tmp_path / "board.db"
+    hid = post_and_get_id(capsys, db)
+    code, out, err = run(capsys, "--db", str(db), "claim", hid, "--agent", "pickle")
+    assert code == 0
+
+    code, out, err = run(capsys, "--db", str(db), "update", hid, "--title", "nope")
+    assert code == 1 and "forbidden" in err and "pickle" in err
+
+    code, out, err = run(capsys, "--db", str(db), "cancel", hid, "--agent", "muse")
+    assert code == 1 and "forbidden" in err
+
+    code, out, err = run(capsys, "--db", str(db), "update", hid, "--agent", "pickle", "--title", "ok")
+    assert code == 0, err
+    code, out, err = run(capsys, "--db", str(db), "cancel", hid, "--agent", "pickle", "--note", "dropped")
+    assert code == 0, err
+
+
+def test_cli_new_command_error_codes(tmp_path, capsys):
+    db = tmp_path / "board.db"
+    hid = post_and_get_id(capsys, db)
+
+    code, out, err = run(capsys, "--db", str(db), "update", hid)
+    assert code == 1 and "validation_error" in err and "no fields to update" in err
+
+    code, out, err = run(capsys, "--db", str(db), "update", hid, "--payload", "not json")
+    assert code == 1 and "validation_error" in err and "--payload" in err
+
+    code, out, err = run(capsys, "--db", str(db), "update", hid, "--payload", "[1, 2]")
+    assert code == 1 and "validation_error" in err
+
+    code, out, err = run(capsys, "--db", str(db), "reopen", hid)
+    assert code == 1 and "invalid_transition" in err
+
+    code, out, err = run(capsys, "--db", str(db), "cancel", hid)
+    assert code == 0
+    code, out, err = run(capsys, "--db", str(db), "cancel", hid)
+    assert code == 1 and "invalid_transition" in err
+    code, out, err = run(capsys, "--db", str(db), "update", hid, "--title", "x")
+    assert code == 1 and "invalid_transition" in err
+
+    code, out, err = run(capsys, "--db", str(db), "cancel", "deadbeefcafe")
+    assert code == 1 and "not_found" in err
+    code, out, err = run(capsys, "--db", str(db), "reopen", "deadbeefcafe")
+    assert code == 1 and "not_found" in err
+
+
+def test_cli_search_and_brief_recent_limit(tmp_path, capsys):
+    db = tmp_path / "board.db"
+    a = post_and_get_id(capsys, db, "--title", "릴리스 노트 발행")
+    b = post_and_get_id(capsys, db, "--title", "Other task")
+
+    code, out, err = run(capsys, "--db", str(db), "list", "--search", "릴리스", "--json")
+    assert code == 0
+    assert [h["id"] for h in json.loads(out)["handoffs"]] == [a]
+
+    code, out, err = run(capsys, "--db", str(db), "list", "--search", "nothing-here")
+    assert code == 0 and "No handoffs." in out
+
+    # finish one handoff, then limit the brief's recently-completed list
+    run(capsys, "--db", str(db), "claim", b, "--agent", "pickle")
+    run(capsys, "--db", str(db), "complete", b, "--agent", "pickle", "--summary", "done")
+
+    code, out, err = run(capsys, "--db", str(db), "brief", "--recent-limit", "0", "--json")
+    assert code == 0
+    assert json.loads(out)["recently_completed"] == []
+
+    code, out, err = run(capsys, "--db", str(db), "brief", "--recent-limit", "1", "--json")
+    assert code == 0
+    assert len(json.loads(out)["recently_completed"]) == 1
+
+    code, out, err = run(capsys, "--db", str(db), "brief", "--recent-limit", "-1")
+    assert code == 1 and "validation_error" in err
 
 
 # ---------------------------------------------------------------------------

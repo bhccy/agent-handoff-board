@@ -24,7 +24,7 @@
 | | |
 |---|---|
 | 전송 방식 | **stdio MCP**(`agent-handoff mcp --stdio`), **Streamable HTTP MCP**(`POST /mcp`), **JSON REST**(`/api/*`), **CLI** |
-| MCP 도구 | `board_brief`, `post_handoff`, `list_handoffs`, `claim_handoff`, `request_approval`, `approve_handoff`, `complete_handoff` |
+| MCP 도구 | `board_brief`, `post_handoff`, `list_handoffs`, `claim_handoff`, `request_approval`, `approve_handoff`, `complete_handoff`, `update_handoff`, `cancel_handoff`, `reopen_handoff` |
 | 저장소 | SQLite(WAL), 파라미터 바인딩 쿼리, `handoff_events` 감사 로그 |
 | 동시성 | `BEGIN IMMEDIATE` + `UPDATE ... WHERE status = 'open'` — 선점 승자는 항상 한 명 |
 | 보안 | 기본 `127.0.0.1` 바인딩, 선택적 Bearer 토큰, 브라우저 Origin 검사 |
@@ -99,6 +99,31 @@ Approved 9b1e4d7c0a22 — now open: 12번 인보이스 발송
 
 `--decision rejected`를 주면 인계가 취소(`canceled`)됩니다.
 
+### 수정·취소·재개
+
+올린 뒤 상황이 바뀌면 내용을 고치거나, 필요 없어진 일을 이유와 함께 취소하거나, 닫힌 일을 다시 대기열에 올립니다.
+
+```bash
+# 열린 항목(또는 선점한 항목은 선점자 이름으로)의 제목·우선순위·payload 등 수정
+$ agent-handoff update 3f9a1c2b7d10 --agent claude-code --title "v0.2 릴리스 노트 발행" --priority high
+Updated 3f9a1c2b7d10 — v0.2 릴리스 노트 발행
+  status: open | priority: high | to: claude-code | from: muse
+
+# 이유를 남기고 취소 (cancel_reason에 저장되어 show·--json에 표시)
+$ agent-handoff cancel 3f9a1c2b7d10 --note "최종본 기다리는 중"
+Canceled 3f9a1c2b7d10 — v0.2 릴리스 노트 발행
+  reason: 최종본 기다리는 중
+
+# 완료·취소된 항목 재개 (선점·결과 기록은 지워짐)
+$ agent-handoff reopen 3f9a1c2b7d10 --agent owner --note "새 커버 아트"
+Reopened 3f9a1c2b7d10 — now open: v0.2 릴리스 노트 발행
+
+# 제목·요약에서 글자 검색
+$ agent-handoff list --search "릴리스 노트"
+```
+
+규칙: `update`는 `open`·`in_progress`·`needs_approval` 상태에서 씁니다(선점된 항목은 선점자만, 닫힌 항목은 먼저 reopen). `cancel`도 같은 세 상태에서 쓸 수 있고, `in_progress`는 선점자만 가능하며 `note`는 `cancel_reason`으로 남습니다. `reopen`은 `done`·`canceled`에만 쓸 수 있고, 승인이 필요했는데 승인된 적이 없는 항목이면 사람이 다시 결정하도록 `needs_approval`로 돌아갑니다(그 외에는 `open`). 삭제는 없습니다 — 취소한 항목은 기록으로 보드에 남습니다.
+
 ## 앱별 연결 방법
 
 ### Claude Code — stdio MCP
@@ -163,13 +188,16 @@ MCP 프로토콜 버전 `2025-06-18`, `2025-03-26`, `2024-11-05`를 지원합니
 
 | 도구 | 하는 일 | 주요 인자 |
 |---|---|---|
-| `board_brief` | **가장 먼저 호출.** 상태별 개수, 대기 중인 승인(질문 포함), 가져갈 수 있는 일, 진행 중인 일, 최근 완료, 에이전트별 집계, 읽기 쉬운 `text` 요약. | `board_id`(기본 `default`) |
+| `board_brief` | **가장 먼저 호출.** 상태별 개수, 대기 중인 승인(질문 포함), 가져갈 수 있는 일, 진행 중인 일, 최근 완료, 에이전트별 집계, 읽기 쉬운 `text` 요약. | `board_id`(기본 `default`), `recent_limit`(0–100, 기본 5) |
 | `post_handoff` | 인계 생성. 기본은 `open`, `requires_approval=true`면 `needs_approval`로 시작(`decision_prompt` 필수). | `title`(필수), `summary`, `from_agent`, `to_agent`, `board_id`, `priority`, `payload`, `requires_approval`, `decision_prompt` |
-| `list_handoffs` | 대기열 순서로 목록 조회: `open` → `in_progress` → `needs_approval` → `done` → `canceled`. 같은 상태 안에서는 높은 우선순위 → 오래된 순. | `board_id`(`*`는 전체), `status`(문자열 또는 목록, `active`/`all` 가능), `agent`, `priority`, `limit` |
+| `list_handoffs` | 대기열 순서로 목록 조회: `open` → `in_progress` → `needs_approval` → `done` → `canceled`. 같은 상태 안에서는 높은 우선순위 → 오래된 순. | `board_id`(`*`는 전체), `status`(문자열 또는 목록, `active`/`all` 가능), `agent`, `priority`, `search`(제목·요약 글자 검색), `limit` |
 | `claim_handoff` | `open` 항목을 `agent` 이름으로 **원자적으로** 선점 → `in_progress`. 다른 에이전트가 이미 가져갔거나, 승인 대기거나, 다른 에이전트 지정이거나, 닫힌 항목이면 `claim_conflict`(`reason`: `already_claimed` / `approval_required` / `assigned_to_other` / `not_open`). | `handoff_id`, `agent` |
 | `request_approval` | `open` 또는 `in_progress` 항목을 사람 질문과 함께 `needs_approval`로 보류. 승인되면 `in_progress`(선점 유지) 또는 `open`으로 복귀. | `handoff_id`, `agent`, `decision_prompt` |
 | `approve_handoff` | `needs_approval` 항목에 사람의 결정을 기록. `approved` → `open`(이미 선점됐다면 `in_progress`), `rejected` → `canceled`. | `handoff_id`, `decision`, `decided_by`, `note` |
 | `complete_handoff` | 내가 선점한 `in_progress` 항목을 `done`으로 마감하고 `result_summary` 기록. 선점한 에이전트만 가능. | `handoff_id`, `agent`, `result_summary` |
+| `update_handoff` | `open`·`in_progress`·`needs_approval` 항목의 `title`, `summary`, `priority`, `to_agent`, `payload`, `decision_prompt` 중 지정한 필드만 수정. 최소 한 필드 필요, 선점된 항목은 선점자만(`agent` 전달). 닫힌 항목은 reopen 후에만. | `handoff_id`, `agent`, `title`, `summary`, `priority`, `to_agent`, `payload`, `decision_prompt` |
+| `cancel_handoff` | `open`·`in_progress`·`needs_approval` 항목을 `canceled`로 취소. `note`는 `cancel_reason`으로 저장. 선점된 항목은 선점자만. | `handoff_id`, `agent`, `note` |
+| `reopen_handoff` | `done`·`canceled` 항목을 재개. 선점·결과·취소 이유를 지듦. 승인이 필요했는데 승인된 적이 없으면 `needs_approval`, 그 외에는 `open`. | `handoff_id`, `agent`, `note` |
 
 모든 도구는 표준 MCP `CallToolResult`를 돌려줍니다. `content[0].text`에 JSON 문자열, `structuredContent`에 같은 객체, 성공이면 `isError: false`. 도메인 오류(충돌·검증·없음 등)는 `isError: true`와 `structuredContent.error = {"code", "message", ...상세}`로 돌아오므로 에이전트가 이유(예: `reason: "approval_required"`)를 보고 대응할 수 있습니다.
 
@@ -192,17 +220,20 @@ post_handoff ──► [open] ──claim_handoff──► [in_progress] ──c
 - `to_agent`가 지정돼 있으면(`*`, `any`, 빈 값이 아니면) 그 에이전트만 선점할 수 있습니다(대소문자 무시).
 - 선점은 원자적입니다. 여러 스레드·프로세스가 동시에 선점해도 승자는 하나, 나머지는 현재 상태와 선점자 정보가 담긴 `claim_conflict`를 받습니다.
 - 승인 후: 선점 전이면 `open`, 이미 선점됐으면 `in_progress`(선점 유지)로 돌아갑니다.
-- 거절하면 `canceled`. 이후 선점·완료 불가.
+- 거절하면 `canceled`. 이후 선점·완료 불가(재개 전까지).
 - 완료는 선점한 에이전트가 `in_progress` 상태에서만 호출할 수 있습니다.
-- 모든 전이는 `handoff_events`에 `created`, `claimed`, `approval_requested`, `approved`/`rejected`, `completed`로 기록됩니다.
+- `update_handoff`와 `cancel_handoff`는 `open`·`in_progress`·`needs_approval`에서 가능하며, `in_progress`는 선점한 에이전트만 할 수 있습니다. `done`·`canceled`는 닫힌 상태라 먼저 `reopen_handoff`해야 합니다.
+- `cancel_handoff`의 `note`는 `cancel_reason`으로 남고 항목은 기록으로 보드에 남습니다(하드 삭제 없음).
+- `reopen_handoff`는 `done`·`canceled`에서만 가능하고 선점·`result_summary`·`cancel_reason`을 지웁니다. 승인이 필요했으나 승인된 적이 없는 항목은 `needs_approval`(다시 사람 결정), 그 외에는 `open`으로 돌아갑니다.
+- 모든 전이는 `handoff_events`에 `created`, `claimed`, `approval_requested`, `approved`/`rejected`, `completed`, `updated`, `canceled`, `reopened`로 기록됩니다.
 
 ## HTTP API (`agent-handoff serve` 실행 시)
 
 | 메서드·경로 | 설명 |
 |---|---|
 | `POST /mcp` | Streamable HTTP MCP 엔드포인트(JSON-RPC 2.0, 단건·배치). 알림은 `202` 빈 본문 |
-| `GET /health` | `{"status":"ok","service":"agent-handoff-board","version":...,"time":...}` (토큰 불필요) |
-| `GET /api/handoffs` | 목록. 쿼리: `board_id`(또는 `board`, `*` 전체), `status`, `agent`, `priority`, `limit` |
+| `GET /health` | `{"status":"ok","service":"agent-handoff-board","version":...,"time":...}` (토큰 불필요, `HEAD /health`도 가능) |
+| `GET /api/handoffs` | 목록. 쿼리: `board_id`(또는 `board`, `*` 전체), `status`, `agent`, `priority`, `search`, `limit` |
 | `POST /api/handoffs` | 인계 생성 → `201 {"handoff": {...}}` |
 | `GET /api/handoffs/{id}` | `{"handoff": {...}, "events": [...]}` |
 | `GET /api/handoffs/{id}/events` | 이벤트 목록 |
@@ -210,10 +241,13 @@ post_handoff ──► [open] ──claim_handoff──► [in_progress] ──c
 | `POST /api/handoffs/{id}/request-approval` | `{"agent": "...", "decision_prompt": "..."}` |
 | `POST /api/handoffs/{id}/approve` | `{"decision": "approved"\|"rejected", "decided_by": "human", "note": "..."}` |
 | `POST /api/handoffs/{id}/complete` | `{"agent": "...", "result_summary": "..."}` |
-| `GET /api/brief?board_id=default` | `board_brief` 도구와 같은 브리핑 |
+| `POST /api/handoffs/{id}/update` | `agent`, `title`, `summary`, `priority`, `to_agent`, `payload`, `decision_prompt` 중 원하는 필드 |
+| `POST /api/handoffs/{id}/cancel` | `{"agent": "...", "note": "..."}` (둘 다 선택, 진행 중이면 `agent`는 선점자) |
+| `POST /api/handoffs/{id}/reopen` | `{"agent": "...", "note": "..."}` (둘 다 선택) |
+| `GET /api/brief?board_id=default&recent_limit=5` | `board_brief` 도구와 같은 브리핑(`recent_limit` 0–100, 기본 5) |
 | `GET /api/boards` | 보드 목록과 상태별 개수 |
 
-오류는 JSON(`{"error": {"code", "message", ...}}`)이며 상태 코드는 `400`(검증), `401`(토큰 오류), `403`(권한/Origin), `404`(없음), `409`(선점 충돌·잘못된 전이)입니다.
+오류는 JSON(`{"error": {"code", "message", ...}}`)이며 상태 코드는 `400`(검증), `401`(토큰 오류), `403`(권한/Origin), `404`(없음), `409`(선점 충돌·잘못된 전이), `405`(PUT/PATCH/DELETE 등 미지원 메서드, `Allow: GET, POST, OPTIONS` 헤더 포함)입니다. `HEAD`는 본문 없이 `GET`과 같은 헤더를 돌려주며, 허용된 브라우저 `Origin`에는 CORS 헤더(`Access-Control-Allow-Origin`·preflight의 `Access-Control-Allow-Headers`)를 응답합니다.
 
 ## CLI 요약
 
@@ -224,13 +258,16 @@ agent-handoff [--db PATH] [--board BOARD_ID] <command> [options]
 | 명령 | 하는 일 |
 |---|---|
 | `post` | 인계 올리기 (`--title`, `--summary`, `--from-agent`, `--to-agent`, `--priority`, `--payload`, `--requires-approval`, `--decision-prompt`, `--json`) |
-| `list` | 대기열 순 목록 (`--status` 반복 가능, `active`/`all`, `--agent`, `--priority`, `--limit`, `--json`) |
+| `list` | 대기열 순 목록 (`--status` 반복 가능, `active`/`all`, `--agent`, `--priority`, `--search`, `--limit`, `--json`) |
 | `show <id>` | 인계 하나와 감사 이벤트 보기 |
 | `claim <id> --agent A` | 원자적으로 선점 |
 | `request-approval <id> --agent A --prompt P` | 사람에게 질문하며 보류 |
 | `approve <id> --decision approved\|rejected [--by NAME] [--note TEXT]` | 사람 결정 기록 |
 | `complete <id> --agent A [--summary TEXT]` | 완료 처리 |
-| `brief` | 보드 브리핑 |
+| `update <id> [--agent A] [--title T] [--summary S] [--priority P] [--to-agent A] [--payload JSON] [--decision-prompt P]` | 활성 항목 수정(최소 한 필드) |
+| `cancel <id> [--agent A] [--note TEXT]` | 활성 항목 취소(`--note`는 `cancel_reason`) |
+| `reopen <id> [--agent A] [--note TEXT]` | 완료·취소 항목 재개 |
+| `brief [--recent-limit N]` | 보드 브리핑(`--recent-limit` 0–100, 기본 5) |
 | `boards` | 보드 목록 |
 | `mcp [--stdio]` | stdio MCP 서버 실행 |
 | `serve [--host] [--port] [--token] [--allow-origin] [--quiet]` | Streamable HTTP MCP + REST 서버 실행 |
@@ -263,7 +300,7 @@ pip install -e ".[test]"
 python3 -m pytest
 ```
 
-테스트는 저장소(CRUD, 스레드 경합 선점, 승인 게이트, 감사 로그, 필터, 브리핑, WAL, SQL 인젝션 안전성), MCP 도구 계층, JSON-RPC 프로토콜, 실제 stdio 서브프로세스, 실서버 HTTP(`/mcp`, `/health`, REST, 인증, Origin 검사, SSE), 모든 CLI 하위 명령을 다룹니다.
+테스트는 저장소(CRUD, 스레드 경합 선점, 승인 게이트, 수정·취소·재개, 글자 검색, 감사 로그, 필터, 브리핑 한도, WAL, v0.1.0 스키마 이전, SQL 인젝션 안전성), MCP 도구 계층, JSON-RPC 프로토콜, 실제 stdio 서브프로세스, 실서버 HTTP(`/mcp`, `/health`, REST, 인증, Origin 검사, CORS, HEAD/405, SSE), 모든 CLI 하위 명령을 다룹니다.
 
 ## 라이선스
 

@@ -29,6 +29,7 @@ You interact with it in one of two equivalent ways:
 8. **Use `payload` for machine-readable data** (URLs, ids, parameters) and `title`/`summary` for the human-readable story. Put secrets nowhere.
 9. **Use `priority` deliberately**: `high` only for things that block someone or are time-critical; default `normal`; `low` for someday tasks.
 10. **One item per unit of work.** Post a new handoff instead of silently stacking unrelated work onto an existing one.
+11. **Edit instead of reposting.** Fix a title, summary, priority, addressee, payload or decision question with `update_handoff` while the item is still active (a claimed item only by its claimer). Use `cancel_handoff` with a note instead of deleting when work is no longer needed; there is no hard delete. Reopen a `done` or `canceled` item with `reopen_handoff` only when it really needs another pass — a gated item that was never approved returns to `needs_approval`, not `open`.
 
 ## Tools (MCP) and CLI equivalents
 
@@ -41,13 +42,18 @@ You interact with it in one of two equivalent ways:
 | Ask the human a question mid-flight | `request_approval {handoff_id, agent, decision_prompt}` | `agent-handoff request-approval <id> --agent <name> --prompt "..."` |
 | Record the human's decision | `approve_handoff {handoff_id, decision: "approved"\|"rejected", decided_by?, note?}` | `agent-handoff approve <id> --decision approved --by <who> --note "..."` |
 | Finish a claimed handoff | `complete_handoff {handoff_id, agent, result_summary?}` | `agent-handoff complete <id> --agent <name> --summary "..."` |
-| Inspect one handoff + history | `list_handoffs` / | `agent-handoff show <id>` |
+| Fix fields of an active handoff | `update_handoff {handoff_id, agent?, title?, summary?, priority?, to_agent?, payload?, decision_prompt?}` | `agent-handoff update <id> [--agent <name>] [--title ...] [--summary ...] [--priority ...] [--to-agent ...] [--payload '{...}'] [--decision-prompt "..."]` |
+| Cancel an active handoff with a reason | `cancel_handoff {handoff_id, agent?, note?}` | `agent-handoff cancel <id> [--agent <name>] [--note "..."]` |
+| Reopen a done or canceled handoff | `reopen_handoff {handoff_id, agent?, note?}` | `agent-handoff reopen <id> [--agent <name>] [--note "..."]` |
+| Inspect one handoff + history | — | `agent-handoff show <id>` |
 
 Notes:
 
 - `to_agent` empty, `*` or `any` means any agent may claim. A specific name means only that agent (case-insensitive) may claim.
 - `handoff_id` is 12 hex characters; an unambiguous prefix of 3+ characters also works.
 - `status` filter accepts `open`, `in_progress`, `needs_approval`, `done`, `canceled`, `active` (the three non-closed ones), `all`, or a list.
+- `list_handoffs` accepts `search` (case-insensitive text in title/summary). `board_brief` accepts `recent_limit` (0–100, default 5).
+- `update_handoff` / `cancel_handoff` work on `open`, `in_progress` and `needs_approval`; an `in_progress` handoff can only be changed by its claimer (pass `agent`), and `done`/`canceled` items must be reopened first. `cancel_handoff` stores the note as `cancel_reason`. `reopen_handoff` clears the claim and result; a gated item whose last decision was not `approved` goes back to `needs_approval`.
 - `board_brief` returns structured fields (`counts`, `pending_approvals`, `open`, `in_progress`, `recently_completed`, `agents`) plus a readable `text` string. Show the `text` to the human when they ask "what's on the board?".
 - Tool results have `isError: false` and the JSON in `structuredContent` (also in `content[0].text`) on success. Domain failures have `isError: true` with `structuredContent.error = {"code", "message", ...}` — read `code`/`reason` instead of retrying blindly.
 
@@ -87,7 +93,7 @@ If the human tells you in conversation "approve it" / "reject it" for a pending 
 | `claim_conflict` (`approval_required`) | Waiting on a human | Tell the human the `decision_prompt`; wait. |
 | `claim_conflict` (`assigned_to_other`) | Addressed to someone else | Leave it for `assigned_to`. |
 | `claim_conflict` (`not_open`) | Done or canceled | Nothing to do. |
-| `invalid_transition` | e.g. completing an unclaimed item, approving an open one | Check the current status with `board_brief` / `show`. |
+| `invalid_transition` | e.g. completing an unclaimed item, approving an open one, editing a closed one | Check the current status with `board_brief` / `show`; reopen first if it is closed. |
 | `forbidden` | Wrong agent name for this claim/request | Use the agent name that claimed it. |
 | `not_found` | Unknown id/prefix | Re-list with `list_handoffs`. |
 | `validation_error` | Missing or malformed argument | Fix the argument and retry. |

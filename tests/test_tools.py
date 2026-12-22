@@ -320,3 +320,185 @@ def test_unknown_tool_name_in_call_tool(store):
 def test_non_mapping_arguments(store):
     error = err(call_tool(store, "board_brief", ["not", "a", "mapping"]))  # type: ignore[arg-type]
     assert error["code"] == "validation_error"
+
+
+# ---------------------------------------------------------------------------
+# v0.2.0: update / cancel / reopen, search, recent_limit
+# ---------------------------------------------------------------------------
+
+
+def test_edit_cancel_reopen_tools_are_exposed():
+    for name in ("update_handoff", "cancel_handoff", "reopen_handoff"):
+        assert name in TOOL_NAMES
+    schema = {t["name"]: t["inputSchema"] for t in TOOLS}
+    assert schema["update_handoff"]["required"] == ["handoff_id"]
+    assert "payload" in schema["update_handoff"]["properties"]
+    assert schema["cancel_handoff"]["required"] == ["handoff_id"]
+    assert schema["reopen_handoff"]["required"] == ["handoff_id"]
+    assert "search" in schema["list_handoffs"]["properties"]
+    assert "recent_limit" in schema["board_brief"]["properties"]
+
+
+def test_update_cancel_reopen_via_tools(store):
+    posted = ok(
+        call_tool(
+            store,
+            "post_handoff",
+            {"title": "Draft episode 13", "summary": "old notes", "from_agent": "muse", "priority": "low"},
+        )
+    )["handoff"]
+
+    updated = ok(
+        call_tool(
+            store,
+            "update_handoff",
+            {
+                "handoff_id": posted["id"],
+                "agent": "muse",
+                "title": "Publish episode 13",
+                "priority": "high",
+                "to_agent": "pickle",
+                "payload": {"slot": "19:00"},
+            },
+        )
+    )["handoff"]
+    assert updated["title"] == "Publish episode 13"
+    assert updated["priority"] == "high"
+    assert updated["to_agent"] == "pickle"
+    assert updated["payload"] == {"slot": "19:00"}
+
+    # the updated priority shows up in the brief
+    brief = ok(call_tool(store, "board_brief", {"recent_limit": 0}))
+    assert brief["open"][0]["title"] == "Publish episode 13"
+    assert brief["recently_completed"] == []
+
+    canceled = ok(call_tool(store, "cancel_handoff", {"handoff_id": posted["id"], "agent": "muse", "note": "rescheduled"}))[
+        "handoff"
+    ]
+    assert canceled["status"] == "canceled"
+    assert canceled["cancel_reason"] == "rescheduled"
+    assert ok(call_tool(store, "board_brief", {}))["counts"]["canceled"] == 1
+
+    reopened = ok(call_tool(store, "reopen_handoff", {"handoff_id": posted["id"], "agent": "owner", "note": "back on"}))[
+        "handoff"
+    ]
+    assert reopened["status"] == "open"
+    assert reopened["cancel_reason"] is None
+    assert ok(call_tool(store, "claim_handoff", {"handoff_id": posted["id"], "agent": "pickle"}))["handoff"]["status"] == "in_progress"
+
+    # a claimed handoff can be edited only by its claimer
+    forbidden = err(
+        call_tool(store, "update_handoff", {"handoff_id": posted["id"], "agent": "muse", "summary": "x"})
+    )
+    assert forbidden["code"] == "forbidden"
+    ok_edit = ok(
+        call_tool(store, "update_handoff", {"handoff_id": posted["id"], "agent": "pickle", "summary": "working"})
+    )
+    assert ok_edit["handoff"]["summary"] == "working"
+
+    completed = ok(
+        call_tool(
+            store,
+            "complete_handoff",
+            {"handoff_id": posted["id"], "agent": "pickle", "result_summary": "published"},
+        )
+    )["handoff"]
+    assert completed["status"] == "done"
+    again = ok(call_tool(store, "reopen_handoff", {"handoff_id": posted["id"]}))["handoff"]
+    assert again["status"] == "open"
+    assert again["claimed_by"] is None
+    assert again["result_summary"] is None
+    assert [e["event"] for e in store.get_events(posted["id"])] == [
+        "created",
+        "updated",
+        "canceled",
+        "reopened",
+        "claimed",
+        "updated",
+        "completed",
+        "reopened",
+    ]
+
+
+def test_reopen_rejected_gate_via_tools_goes_back_to_needs_approval(store):
+    posted = ok(
+        call_tool(
+            store,
+            "post_handoff",
+            {"title": "Buy ads", "requires_approval": True, "decision_prompt": "Spend 50 USD?"},
+        )
+    )["handoff"]
+    ok(call_tool(store, "approve_handoff", {"handoff_id": posted["id"], "decision": "rejected", "note": "no"}))
+    reopened = ok(call_tool(store, "reopen_handoff", {"handoff_id": posted["id"]}))["handoff"]
+    assert reopened["status"] == "needs_approval"
+    assert reopened["decision_result"] is None
+    assert reopened["decision_prompt"] == "Spend 50 USD?"
+    blocked = err(call_tool(store, "claim_handoff", {"handoff_id": posted["id"], "agent": "pickle"}))
+    assert blocked["reason"] == "approval_required"
+
+
+def test_list_handoffs_search_through_tools(store):
+    ok(call_tool(store, "post_handoff", {"title": "Release notes", "summary": "v0.2 draft", "board_id": "b1"}))
+    ok(call_tool(store, "post_handoff", {"title": "릴리스 노트", "summary": "초안", "board_id": "b1"}))
+    ok(call_tool(store, "post_handoff", {"title": "Other", "board_id": "b1"}))
+
+    found = ok(call_tool(store, "list_handoffs", {"board_id": "b1", "search": "RELEASE"}))
+    assert found["count"] == 1
+    assert found["handoffs"][0]["title"] == "Release notes"
+
+    korean = ok(call_tool(store, "list_handoffs", {"board_id": "b1", "search": "초안"}))
+    assert [h["title"] for h in korean["handoffs"]] == ["릴리스 노트"]
+
+    none = ok(call_tool(store, "list_handoffs", {"board_id": "b1", "search": "missing"}))
+    assert none["count"] == 0
+    assert none["handoffs"] == []
+
+
+def test_board_brief_recent_limit_through_tools(store):
+    for i in range(3):
+        h = ok(call_tool(store, "post_handoff", {"title": f"job-{i}"}))["handoff"]
+        ok(call_tool(store, "claim_handoff", {"handoff_id": h["id"], "agent": "pickle"}))
+        ok(call_tool(store, "complete_handoff", {"handoff_id": h["id"], "agent": "pickle", "result_summary": "ok"}))
+    assert len(ok(call_tool(store, "board_brief", {"recent_limit": 1}))["recently_completed"]) == 1
+    assert ok(call_tool(store, "board_brief", {"recent_limit": 0}))["recently_completed"] == []
+
+
+@pytest.mark.parametrize(
+    "tool_name,arguments,expected_code",
+    [
+        ("update_handoff", {}, "validation_error"),
+        ("update_handoff", {"handoff_id": "x"}, "validation_error"),
+        ("update_handoff", {"handoff_id": "x", "bogus": 1, "title": "t"}, "validation_error"),
+        ("update_handoff", {"handoff_id": "deadbeefcafe", "title": "t"}, "not_found"),
+        ("update_handoff", {"handoff_id": "x", "title": "t", "payload": [1]}, "validation_error"),
+        ("cancel_handoff", {}, "validation_error"),
+        ("cancel_handoff", {"handoff_id": "x", "bogus": 1}, "validation_error"),
+        ("cancel_handoff", {"handoff_id": "deadbeefcafe"}, "not_found"),
+        ("reopen_handoff", {}, "validation_error"),
+        ("reopen_handoff", {"handoff_id": "x", "bogus": 1}, "validation_error"),
+        ("reopen_handoff", {"handoff_id": "deadbeefcafe"}, "not_found"),
+        ("list_handoffs", {"search": 5}, "validation_error"),
+        ("list_handoffs", {"search": "x" * 201}, "validation_error"),
+        ("board_brief", {"recent_limit": -1}, "validation_error"),
+        ("board_brief", {"recent_limit": 101}, "validation_error"),
+        ("board_brief", {"recent_limit": "5"}, "validation_error"),
+    ],
+)
+def test_v020_tool_errors_are_clean(store, tool_name, arguments, expected_code):
+    error = err(call_tool(store, tool_name, arguments))
+    assert error["code"] == expected_code
+
+
+def test_reopen_open_handoff_via_tool_is_invalid_transition(store):
+    posted = ok(call_tool(store, "post_handoff", {"title": "plain"}))["handoff"]
+    error = err(call_tool(store, "reopen_handoff", {"handoff_id": posted["id"]}))
+    assert error["code"] == "invalid_transition"
+    assert error["current_status"] == "open"
+
+
+def test_cancel_claimed_handoff_by_wrong_agent_via_tool_is_forbidden(store):
+    posted = ok(call_tool(store, "post_handoff", {"title": "plain"}))["handoff"]
+    ok(call_tool(store, "claim_handoff", {"handoff_id": posted["id"], "agent": "winner"}))
+    error = err(call_tool(store, "cancel_handoff", {"handoff_id": posted["id"], "agent": "loser"}))
+    assert error["code"] == "forbidden"
+    assert error["claimed_by"] == "winner"

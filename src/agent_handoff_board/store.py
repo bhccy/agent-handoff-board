@@ -99,6 +99,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         payload           TEXT NOT NULL DEFAULT '{}',
         decision_prompt   TEXT,
         decision_result   TEXT,
+        cancel_reason     TEXT,
         result_summary    TEXT,
         claimed_by        TEXT,
         claimed_at        TEXT,
@@ -128,9 +129,15 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_events_handoff ON handoff_events(handoff_id, id)",
 )
 
+# Columns added after 0.1.0. Applied with ``ALTER TABLE`` when an older
+# database file is opened, so existing boards keep working after an upgrade.
+_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("cancel_reason", "ALTER TABLE handoffs ADD COLUMN cancel_reason TEXT"),
+)
+
 _HANDOFF_COLUMNS = (
     "id, board_id, title, summary, from_agent, to_agent, status, priority, payload, "
-    "decision_prompt, decision_result, result_summary, claimed_by, claimed_at, "
+    "decision_prompt, decision_result, cancel_reason, result_summary, claimed_by, claimed_at, "
     "requires_approval, decided_by, created_at, updated_at"
 )
 
@@ -287,6 +294,12 @@ def _is_unassigned(to_agent: str | None) -> bool:
     return (to_agent or "").strip().lower() in _UNASSIGNED
 
 
+def _escape_like(text: str) -> str:
+    """Escape ``%``, ``_`` and the escape character itself for LIKE."""
+
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _row_to_handoff(row: sqlite3.Row) -> dict[str, Any]:
     payload_raw = row["payload"]
     try:
@@ -313,6 +326,7 @@ def _row_to_handoff(row: sqlite3.Row) -> dict[str, Any]:
         "payload": payload,
         "decision_prompt": row["decision_prompt"],
         "decision_result": decision_result,
+        "cancel_reason": row["cancel_reason"],
         "result_summary": row["result_summary"],
         "claimed_by": row["claimed_by"],
         "claimed_at": row["claimed_at"],
@@ -466,6 +480,12 @@ class HandoffStore:
         with self._transaction() as conn:
             for statement in _SCHEMA_STATEMENTS:
                 conn.execute(statement)
+            columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(handoffs)").fetchall()
+            }
+            for column, statement in _MIGRATIONS:
+                if column not in columns:
+                    conn.execute(statement)
             conn.execute(
                 "INSERT OR IGNORE INTO boards (board_id, title, created_at) VALUES (?, ?, ?)",
                 (DEFAULT_BOARD, "", _utc_now()),
@@ -716,6 +736,7 @@ class HandoffStore:
         status: str | Iterable[str] | None = None,
         agent: str | None = None,
         priority: str | None = None,
+        search: str | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         where: list[str] = []
@@ -749,6 +770,21 @@ class HandoffStore:
                 )
             where.append("priority = ?")
             params.append(priority.strip().lower())
+
+        if search is not None:
+            if not isinstance(search, str):
+                raise ValidationError("search must be a string", field="search")
+            needle = search.strip()
+            if len(needle) > _TITLE_MAX:
+                raise ValidationError(
+                    f"search is too long ({len(needle)} > {_TITLE_MAX} characters)", field="search"
+                )
+            if needle:
+                pattern = "%" + _escape_like(needle.lower()) + "%"
+                where.append(
+                    "(lower(title) LIKE ? ESCAPE '\\' OR lower(summary) LIKE ? ESCAPE '\\')"
+                )
+                params.extend([pattern, pattern])
 
         if isinstance(limit, bool) or not isinstance(limit, int):
             raise ValidationError("limit must be an integer", field="limit")
@@ -915,6 +951,267 @@ class HandoffStore:
             ).fetchone()
         return _row_to_handoff(updated)
 
+    # -- editing / cancel / reopen -------------------------------------------
+
+    def update_handoff(
+        self,
+        handoff_id: str,
+        *,
+        agent: str | None = None,
+        title: str | None = None,
+        summary: str | None = None,
+        priority: str | None = None,
+        to_agent: str | None = None,
+        payload: Mapping[str, Any] | None = None,
+        decision_prompt: str | None = None,
+    ) -> dict[str, Any]:
+        """Edit an open, in-progress or needs-approval handoff.
+
+        Only the fields given (not ``None``) are considered. Closed handoffs
+        cannot be edited. While a handoff is ``in_progress`` only the claiming
+        agent may edit it (``agent`` must be passed and match the claimer).
+        """
+
+        if all(
+            value is None
+            for value in (title, summary, priority, to_agent, payload, decision_prompt)
+        ):
+            raise ValidationError(
+                "no fields to update; provide at least one of: "
+                "title, summary, priority, to_agent, payload, decision_prompt"
+            )
+        agent_text = None
+        if agent is not None:
+            agent_text = _clean_agent(agent, "agent", required=False) or None
+
+        new_title = (
+            _clean_text(title, "title", required=True, max_len=_TITLE_MAX)
+            if title is not None
+            else None
+        )
+        new_summary = (
+            _clean_text(summary, "summary", required=False, max_len=_SUMMARY_MAX)
+            if summary is not None
+            else None
+        )
+        new_priority = _clean_priority(priority) if priority is not None else None
+        new_to_agent = (
+            _clean_agent(to_agent, "to_agent", required=False) if to_agent is not None else None
+        )
+        new_prompt = (
+            _clean_text(decision_prompt, "decision_prompt", required=False, max_len=_PROMPT_MAX)
+            if decision_prompt is not None
+            else None
+        )
+        new_payload: dict[str, Any] | None = None
+        if payload is not None:
+            if not isinstance(payload, Mapping):
+                raise ValidationError("payload must be a JSON object (dictionary)", field="payload")
+            new_payload = dict(payload)
+            try:
+                json.dumps(new_payload, ensure_ascii=False)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError(
+                    f"payload is not JSON-serialisable: {exc}", field="payload"
+                ) from exc
+
+        with self._transaction() as conn:
+            row = self._resolve_row(conn, handoff_id)
+            hid = row["id"]
+            status = row["status"]
+            if status in CLOSED_STATUSES:
+                raise InvalidTransition(
+                    f"handoff {hid} is {status}; closed handoffs cannot be edited (reopen it first)",
+                    handoff_id=hid,
+                    current_status=status,
+                )
+            if status == "in_progress":
+                claimer = row["claimed_by"]
+                if agent_text is None:
+                    raise AuthorizationError(
+                        f"handoff {hid} is claimed by '{claimer}'; pass agent='{claimer}' to edit it",
+                        handoff_id=hid,
+                        current_status=status,
+                        claimed_by=claimer,
+                    )
+                if claimer and claimer.lower() != agent_text.lower():
+                    raise AuthorizationError(
+                        f"handoff {hid} is claimed by '{claimer}', not '{agent_text}'",
+                        handoff_id=hid,
+                        current_status=status,
+                        claimed_by=claimer,
+                    )
+
+            changes: dict[str, Any] = {}
+            if new_title is not None and new_title != row["title"]:
+                changes["title"] = new_title
+            if new_summary is not None and new_summary != row["summary"]:
+                changes["summary"] = new_summary
+            if new_priority is not None and new_priority != row["priority"]:
+                changes["priority"] = new_priority
+            if new_to_agent is not None and new_to_agent != row["to_agent"]:
+                changes["to_agent"] = new_to_agent
+            if new_payload is not None:
+                try:
+                    current_payload = json.loads(row["payload"] or "{}")
+                except (TypeError, ValueError):  # pragma: no cover - defensive
+                    current_payload = {}
+                if new_payload != current_payload:
+                    changes["payload"] = json.dumps(new_payload, ensure_ascii=False)
+            if new_prompt is not None:
+                prompt_value = new_prompt or None
+                if prompt_value is None and row["requires_approval"]:
+                    raise ValidationError(
+                        "decision_prompt is required when requires_approval is true",
+                        field="decision_prompt",
+                    )
+                if prompt_value != row["decision_prompt"]:
+                    changes["decision_prompt"] = prompt_value
+
+            if not changes:
+                return _row_to_handoff(row)
+
+            now = _utc_now()
+            assignments = ", ".join(f"{column} = ?" for column in changes)
+            conn.execute(
+                f"UPDATE handoffs SET {assignments}, updated_at = ? WHERE id = ?",
+                (*changes.values(), now, hid),
+            )
+            fields = sorted(changes)
+            self._add_event(
+                conn,
+                handoff_id=hid,
+                board_id=row["board_id"],
+                event="updated",
+                from_status=status,
+                to_status=status,
+                agent=agent_text,
+                note="updated: " + ", ".join(fields),
+                now=now,
+                data={"fields": fields},
+            )
+            updated = conn.execute(
+                f"SELECT {_HANDOFF_COLUMNS} FROM handoffs WHERE id = ?", (hid,)
+            ).fetchone()
+        return _row_to_handoff(updated)
+
+    def cancel_handoff(
+        self, handoff_id: str, agent: str = "", *, note: str | None = None
+    ) -> dict[str, Any]:
+        """Cancel an open, in-progress or needs-approval handoff.
+
+        A claimed (``in_progress``) handoff can only be canceled by its claimer.
+        ``note`` is stored as ``cancel_reason``.
+        """
+
+        agent_text = _clean_agent(agent, "agent", required=False)
+        note_text = _clean_text(note, "note", required=False, max_len=_NOTE_MAX) or None
+        with self._transaction() as conn:
+            row = self._resolve_row(conn, handoff_id)
+            hid = row["id"]
+            status = row["status"]
+            if status not in ("open", "in_progress", "needs_approval"):
+                raise InvalidTransition(
+                    f"handoff {hid} is {status}; only open, in_progress or needs_approval "
+                    "handoffs can be canceled",
+                    handoff_id=hid,
+                    current_status=status,
+                )
+            if status == "in_progress" and row["claimed_by"]:
+                claimer = row["claimed_by"]
+                if not agent_text or claimer.lower() != agent_text.lower():
+                    raise AuthorizationError(
+                        f"handoff {hid} is claimed by '{claimer}'; only the claiming agent can "
+                        "cancel it",
+                        handoff_id=hid,
+                        current_status=status,
+                        claimed_by=claimer,
+                    )
+            now = _utc_now()
+            conn.execute(
+                "UPDATE handoffs SET status = 'canceled', cancel_reason = ?, updated_at = ? "
+                "WHERE id = ? AND status = ?",
+                (note_text, now, hid, status),
+            )
+            self._add_event(
+                conn,
+                handoff_id=hid,
+                board_id=row["board_id"],
+                event="canceled",
+                from_status=status,
+                to_status="canceled",
+                agent=agent_text or None,
+                note=note_text,
+                now=now,
+            )
+            updated = conn.execute(
+                f"SELECT {_HANDOFF_COLUMNS} FROM handoffs WHERE id = ?", (hid,)
+            ).fetchone()
+        return _row_to_handoff(updated)
+
+    def reopen_handoff(
+        self, handoff_id: str, agent: str = "", *, note: str | None = None
+    ) -> dict[str, Any]:
+        """Reopen a ``done`` or ``canceled`` handoff.
+
+        The claim and the recorded result are cleared. A handoff that still has
+        an approval gate that was never granted (requires approval and its last
+        decision is not ``approved``) returns to ``needs_approval`` so a human
+        decides again; everything else returns to ``open``.
+        """
+
+        agent_text = _clean_agent(agent, "agent", required=False)
+        note_text = _clean_text(note, "note", required=False, max_len=_NOTE_MAX) or None
+        with self._transaction() as conn:
+            row = self._resolve_row(conn, handoff_id)
+            hid = row["id"]
+            status = row["status"]
+            if status not in CLOSED_STATUSES:
+                raise InvalidTransition(
+                    f"handoff {hid} is {status}; only done or canceled handoffs can be reopened",
+                    handoff_id=hid,
+                    current_status=status,
+                )
+            decision: Any = None
+            if row["decision_result"]:
+                try:
+                    decision = json.loads(row["decision_result"])
+                except (TypeError, ValueError):  # pragma: no cover - defensive
+                    decision = None
+            approved = isinstance(decision, Mapping) and decision.get("decision") == "approved"
+            gated = bool(row["requires_approval"]) and not approved
+            target_status = "needs_approval" if gated else "open"
+            now = _utc_now()
+            if gated:
+                conn.execute(
+                    "UPDATE handoffs SET status = ?, claimed_by = NULL, claimed_at = NULL, "
+                    "result_summary = NULL, cancel_reason = NULL, decision_result = NULL, "
+                    "decided_by = NULL, updated_at = ? WHERE id = ?",
+                    (target_status, now, hid),
+                )
+            else:
+                conn.execute(
+                    "UPDATE handoffs SET status = ?, claimed_by = NULL, claimed_at = NULL, "
+                    "result_summary = NULL, cancel_reason = NULL, updated_at = ? WHERE id = ?",
+                    (target_status, now, hid),
+                )
+            self._add_event(
+                conn,
+                handoff_id=hid,
+                board_id=row["board_id"],
+                event="reopened",
+                from_status=status,
+                to_status=target_status,
+                agent=agent_text or None,
+                note=note_text,
+                now=now,
+                data={"to_status": target_status},
+            )
+            updated = conn.execute(
+                f"SELECT {_HANDOFF_COLUMNS} FROM handoffs WHERE id = ?", (hid,)
+            ).fetchone()
+        return _row_to_handoff(updated)
+
     def complete_handoff(
         self, handoff_id: str, agent: str, result_summary: str = ""
     ) -> dict[str, Any]:
@@ -965,13 +1262,24 @@ class HandoffStore:
 
     def board_brief(self, board_id: str = DEFAULT_BOARD, *, recent_limit: int = 5) -> dict[str, Any]:
         board = normalize_board_id(board_id)
+        if isinstance(recent_limit, bool) or not isinstance(recent_limit, int):
+            raise ValidationError("recent_limit must be an integer", field="recent_limit")
+        if recent_limit < 0 or recent_limit > 100:
+            raise ValidationError(
+                "recent_limit must be between 0 and 100", field="recent_limit"
+            )
         with self._connection() as conn:
             rows = conn.execute(
                 f"SELECT {_HANDOFF_COLUMNS} FROM handoffs WHERE board_id = ? "
                 f"ORDER BY {_QUEUE_ORDER_SQL}",
                 (board,),
             ).fetchall()
+            completed_rows = conn.execute(
+                "SELECT handoff_id, MAX(id) AS event_id FROM handoff_events "
+                "WHERE event = 'completed' GROUP BY handoff_id"
+            ).fetchall()
         handoffs = [_row_to_handoff(r) for r in rows]
+        completed_event = {r["handoff_id"]: r["event_id"] for r in completed_rows}
 
         counts = {s: 0 for s in STATUSES}
         for h in handoffs:
@@ -982,8 +1290,13 @@ class HandoffStore:
         open_items = [h for h in handoffs if h["status"] == "open"]
         in_progress = [h for h in handoffs if h["status"] == "in_progress"]
         done_items = [h for h in handoffs if h["status"] == "done"]
-        done_items.sort(key=lambda h: (h["updated_at"], h["id"]), reverse=True)
-        recently_completed = done_items[: max(0, recent_limit)]
+        # Newest completion first. The completion event id breaks ties when two
+        # handoffs share the same millisecond timestamp, so the order is stable.
+        done_items.sort(
+            key=lambda h: (h["updated_at"], completed_event.get(h["id"], 0), h["id"]),
+            reverse=True,
+        )
+        recently_completed = done_items[:recent_limit]
 
         agents: dict[str, dict[str, Any]] = {}
         for h in handoffs:

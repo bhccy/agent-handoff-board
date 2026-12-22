@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-handoff-board"
-version = "0.1.0"
+version = "0.2.0"
 description = "Shared task, handoff & approval board for multi-agent apps (Claude Duet, Muse, Pickle, Vooy, Bird) via MCP stdio/HTTP, REST and CLI. Zero dependencies, SQLite-backed."
 readme = "README.md"
 requires-python = ">=3.11"
